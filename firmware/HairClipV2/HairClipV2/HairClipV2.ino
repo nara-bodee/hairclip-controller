@@ -18,7 +18,7 @@
 // VERSION
 // ======================================================
 
-#define FIRMWARE_VERSION "1.0.0"
+#define FIRMWARE_VERSION "1.1.0"
 
 
 // ======================================================
@@ -86,6 +86,19 @@ bool displayEnabled =
 
 bool scrollEnabled =
   true;
+
+
+// พื้นหลังจอ
+// เก็บเป็น RGB888 (0xRRGGBB) ใน NVS
+// สีตัวอักษร/ไอคอนเลือกอัตโนมัติ (ขาว/ดำ) ตามความสว่างพื้นหลัง
+uint32_t backgroundRgb =
+  0x000000;
+
+uint16_t backgroundColor =
+  TFT_BLACK;
+
+uint16_t foregroundColor =
+  TFT_WHITE;
 
 
 // ======================================================
@@ -535,7 +548,7 @@ void drawMoon(
     cx + 7,
     cy - 4,
     14,
-    TFT_BLACK
+    backgroundColor
   );
 }
 
@@ -702,7 +715,7 @@ void drawIconToken(
     drawHeart(
       cx,
       cy,
-      TFT_WHITE
+      foregroundColor
     );
 
     return;
@@ -719,7 +732,7 @@ void drawIconToken(
     drawStar(
       cx,
       cy,
-      TFT_WHITE
+      foregroundColor
     );
 
     return;
@@ -736,7 +749,7 @@ void drawIconToken(
     drawSmile(
       cx,
       cy,
-      TFT_WHITE
+      foregroundColor
     );
 
     return;
@@ -753,7 +766,7 @@ void drawIconToken(
     drawSun(
       cx,
       cy,
-      TFT_WHITE
+      foregroundColor
     );
 
     return;
@@ -770,7 +783,7 @@ void drawIconToken(
     drawMoon(
       cx,
       cy,
-      TFT_WHITE
+      foregroundColor
     );
 
     return;
@@ -787,7 +800,7 @@ void drawIconToken(
     drawMusic(
       cx,
       cy,
-      TFT_WHITE
+      foregroundColor
     );
 
     return;
@@ -2196,6 +2209,8 @@ class CommandCallbacks :
 
     bool currentRuntimeActive;
 
+    uint32_t currentBackground;
+
     unsigned long currentRuntimeSeconds;
 
 
@@ -2269,6 +2284,10 @@ class CommandCallbacks :
         runtimeStartMilliVolts;
 
 
+      currentBackground =
+        backgroundRgb;
+
+
       xSemaphoreGive(
         stateMutex
       );
@@ -2329,6 +2348,10 @@ class CommandCallbacks :
 
       currentRuntimeStartMilliVolts =
         runtimeStartMilliVolts;
+
+
+      currentBackground =
+        backgroundRgb;
     }
 
 
@@ -2339,6 +2362,17 @@ class CommandCallbacks :
             currentSafety
           )
         : "NA";
+
+
+    char backgroundHex[7];
+
+
+    snprintf(
+      backgroundHex,
+      sizeof(backgroundHex),
+      "%06lX",
+      (unsigned long) currentBackground
+    );
 
 
     // ==================================================
@@ -2356,6 +2390,7 @@ class CommandCallbacks :
     // 9 runtime start mV
     // 10 safety
     // 11 firmware
+    // 12 background RRGGBB
     //
     // ==================================================
 
@@ -2431,6 +2466,10 @@ class CommandCallbacks :
       ","
       +
       FIRMWARE_VERSION
+      +
+      ","
+      +
+      backgroundHex
       +
       "\n"
       +
@@ -2845,6 +2884,169 @@ void setScroll(
 
 
 // ======================================================
+// BACKGROUND
+// ======================================================
+
+bool parseHexColor(
+  String text,
+  uint32_t &rgb
+) {
+
+  text.trim();
+
+
+  if (
+    text.startsWith(
+      "#"
+    )
+  ) {
+
+    text =
+      text.substring(
+        1
+      );
+  }
+
+
+  if (
+    text.length() != 6
+  ) {
+
+    return false;
+  }
+
+
+  for (
+    int i = 0;
+    i < 6;
+    i++
+  ) {
+
+    if (
+      !isxdigit(
+        text[i]
+      )
+    ) {
+
+      return false;
+    }
+  }
+
+
+  rgb =
+    strtoul(
+      text.c_str(),
+      nullptr,
+      16
+    );
+
+
+  return true;
+}
+
+
+void applyBackground(
+  uint32_t rgb,
+  bool save
+) {
+
+  rgb &=
+    0xFFFFFF;
+
+
+  const uint8_t r =
+    (rgb >> 16) & 0xFF;
+
+  const uint8_t g =
+    (rgb >> 8) & 0xFF;
+
+  const uint8_t b =
+    rgb & 0xFF;
+
+
+  // ความสว่างตามการมองเห็น (0–255)
+  const uint32_t luma =
+    (
+      r * 299
+      +
+      g * 587
+      +
+      b * 114
+    )
+    /
+    1000;
+
+
+  const uint16_t newBackground =
+    tft.color565(
+      r,
+      g,
+      b
+    );
+
+
+  const uint16_t newForeground =
+    luma > 140
+      ? TFT_BLACK
+      : TFT_WHITE;
+
+
+  if (
+    xSemaphoreTake(
+      stateMutex,
+      pdMS_TO_TICKS(100)
+    )
+    ==
+    pdTRUE
+  ) {
+
+    backgroundRgb =
+      rgb;
+
+
+    xSemaphoreGive(
+      stateMutex
+    );
+
+  } else {
+
+    backgroundRgb =
+      rgb;
+  }
+
+
+  backgroundColor =
+    newBackground;
+
+
+  foregroundColor =
+    newForeground;
+
+
+  u8f.setForegroundColor(
+    newForeground
+  );
+
+
+  if (
+    save
+  ) {
+
+    preferences.putUInt(
+      "bg",
+      rgb
+    );
+  }
+
+
+  // เติมขอบจอที่ sprite ขยายแล้วไม่ครอบคลุม
+  tft.fillScreen(
+    newBackground
+  );
+}
+
+
+// ======================================================
 // COMMAND HANDLER
 // ======================================================
 
@@ -2860,6 +3062,60 @@ void handleCommand(
   ) {
 
     return;
+  }
+
+
+  // ==================================================
+  // BACKGROUND
+  // BG:RRGGBB หรือ BG:#RRGGBB
+  // ==================================================
+
+  if (
+    command.length() >= 3
+  ) {
+
+    String prefix =
+      command.substring(
+        0,
+        3
+      );
+
+
+    prefix.toUpperCase();
+
+
+    if (
+      prefix ==
+      "BG:"
+    ) {
+
+      uint32_t rgb;
+
+
+      if (
+        parseHexColor(
+          command.substring(
+            3
+          ),
+          rgb
+        )
+      ) {
+
+        applyBackground(
+          rgb,
+          true
+        );
+
+      } else {
+
+        debugLine(
+          "Invalid BG command"
+        );
+      }
+
+
+      return;
+    }
   }
 
 
@@ -3062,6 +3318,18 @@ void pushScaledSprite() {
   static uint16_t scaledRow[240];
 
 
+  // readPixel() คืนค่าสีแบบปกติ (RGB565)
+  // แต่จอ ST7789 ต้องการ big-endian
+  // ต้อง swap bytes ไม่งั้นสีที่ไม่ใช่ขาว/ดำจะเพี้ยน
+  const bool oldSwapBytes =
+    tft.getSwapBytes();
+
+
+  tft.setSwapBytes(
+    true
+  );
+
+
   for (
     int sourceY = 0;
     sourceY < sourceHeight;
@@ -3123,6 +3391,11 @@ void pushScaledSprite() {
       );
     }
   }
+
+
+  tft.setSwapBytes(
+    oldSwapBytes
+  );
 }
 
 
@@ -3198,6 +3471,13 @@ void setup() {
     preferences.getBool(
       "scroll",
       true
+    );
+
+
+  backgroundRgb =
+    preferences.getUInt(
+      "bg",
+      0x000000
     );
 
 
@@ -3319,6 +3599,13 @@ void setup() {
 
   u8f.setForegroundColor(
     TFT_WHITE
+  );
+
+
+  // ใช้พื้นหลังที่บันทึกไว้
+  applyBackground(
+    backgroundRgb,
+    false
   );
 
 
@@ -3568,7 +3855,7 @@ void loop() {
   ) {
 
     sprite.fillSprite(
-      TFT_BLACK
+      backgroundColor
     );
 
 

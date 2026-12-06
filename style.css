@@ -551,6 +551,136 @@
   
   
   /* =====================================================
+     BACKGROUND
+  ===================================================== */
+
+  .card-title {
+    font-weight: 700;
+  }
+
+  .background-value {
+    color: #8e8e93;
+
+    font-size: 12px;
+    font-family: ui-monospace, monospace;
+  }
+
+  .bg-picker {
+    display: grid;
+
+    grid-template-columns:
+      repeat(6, 1fr);
+
+    gap: 8px;
+  }
+
+  .bg-swatch,
+  .bg-custom {
+    position: relative;
+
+    min-width: 0;
+
+    aspect-ratio: 1;
+
+    border-radius: 50%;
+
+    cursor: pointer;
+
+    transition:
+      transform 0.15s,
+      box-shadow 0.15s;
+  }
+
+  .bg-swatch {
+    border:
+      1px solid
+      rgba(255, 255, 255, 0.18);
+
+    background: var(--swatch);
+  }
+
+  .bg-swatch:hover:not(:disabled) {
+    transform: scale(1.06);
+  }
+
+  .bg-swatch:active:not(:disabled) {
+    transform: scale(0.92);
+  }
+
+  .bg-swatch.selected {
+    box-shadow:
+      0 0 0 2px #0b0c0e,
+      0 0 0 4px #0a84ff;
+  }
+
+  .bg-swatch:disabled {
+    opacity: 0.4;
+
+    cursor: default;
+  }
+
+  .bg-custom {
+    display: grid;
+
+    place-items: center;
+
+    overflow: hidden;
+
+    border:
+      1px dashed
+      #48484e;
+
+    background:
+      conic-gradient(
+        #ff3b30,
+        #ffcc00,
+        #34c759,
+        #0a84ff,
+        #af52de,
+        #ff3b30
+      );
+
+    color: white;
+
+    font-size: 20px;
+    font-weight: 700;
+
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
+  }
+
+  .bg-custom:has(input:disabled) {
+    opacity: 0.4;
+
+    cursor: default;
+  }
+
+  .bg-custom input {
+    position: absolute;
+
+    inset: 0;
+
+    width: 100%;
+    height: 100%;
+
+    opacity: 0;
+
+    cursor: inherit;
+  }
+
+  .bg-custom span {
+    pointer-events: none;
+  }
+
+  .bg-note {
+    margin: 12px 0 0;
+
+    color: #8e8e93;
+
+    font-size: 12px;
+  }
+
+
+  /* =====================================================
      CONTROLS
   ===================================================== */
   

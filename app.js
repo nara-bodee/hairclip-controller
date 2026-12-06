@@ -125,6 +125,35 @@ const iconButtons =
 
 
 // ======================================================
+// BACKGROUND
+// ======================================================
+
+const backgroundSwatches =
+  document.querySelectorAll(
+    ".bg-swatch"
+  );
+
+
+const backgroundColorInput =
+  document.getElementById(
+    "backgroundColorInput"
+  );
+
+
+const backgroundValue =
+  document.getElementById(
+    "backgroundValue"
+  );
+
+
+// Firmware 1.1.0+ รายงานสีพื้นหลังใน state
+// Firmware เก่าจะเอา "BG:..." ไปแสดงเป็นข้อความ
+// จึงต้องปิดปุ่มไว้จนกว่าจะรู้ว่ารองรับ
+let backgroundSupported =
+  false;
+
+
+// ======================================================
 // BATTERY
 // ======================================================
 
@@ -980,6 +1009,105 @@ function setControlsEnabled(
         !enabled;
     }
   );
+
+
+  setBackgroundControlsEnabled(
+    enabled
+    &&
+    backgroundSupported
+  );
+}
+
+
+function setBackgroundControlsEnabled(
+  enabled
+) {
+
+  backgroundSwatches.forEach(
+    button => {
+
+      button.disabled =
+        !enabled;
+    }
+  );
+
+
+  backgroundColorInput.disabled =
+    !enabled;
+}
+
+
+function normalizeHexColor(
+  value
+) {
+
+  const hex =
+    String(
+      value || ""
+    )
+      .trim()
+      .replace(
+        /^#/,
+        ""
+      )
+      .toUpperCase();
+
+
+  return /^[0-9A-F]{6}$/.test(
+    hex
+  )
+    ? hex
+    : null;
+}
+
+
+function updateBackgroundUI(
+  hex
+) {
+
+  if (
+    !hex
+  ) {
+
+    backgroundValue.textContent =
+      isConnected()
+      &&
+      !backgroundSupported
+        ? "Update firmware"
+        : "—";
+
+
+    backgroundSwatches.forEach(
+      button => {
+
+        button.classList.remove(
+          "selected"
+        );
+      }
+    );
+
+
+    return;
+  }
+
+
+  backgroundValue.textContent =
+    `#${hex}`;
+
+
+  backgroundColorInput.value =
+    `#${hex.toLowerCase()}`;
+
+
+  backgroundSwatches.forEach(
+    button => {
+
+      button.classList.toggle(
+        "selected",
+        button.dataset.color === hex
+      );
+    }
+  );
 }
 
 
@@ -1048,6 +1176,17 @@ function setConnectionStatus(
 
   diagBle.textContent =
     "Disconnected";
+
+
+  // ต้องอ่าน state ใหม่ทุกครั้งที่ต่อ
+  // เผื่อเครื่องถัดไปเป็น firmware เก่า
+  backgroundSupported =
+    false;
+
+
+  updateBackgroundUI(
+    null
+  );
 
 
   setControlsEnabled(
@@ -1210,6 +1349,12 @@ async function readControllerStateDirect({
       "Legacy";
 
 
+    const backgroundHex =
+      normalizeHexColor(
+        parts[12]
+      );
+
+
     // ==================================================
     // V2.12
     // ==================================================
@@ -1367,6 +1512,25 @@ async function readControllerStateDirect({
       displayEnabled;
 
 
+    backgroundSupported =
+      backgroundHex !== null;
+
+
+    updateBackgroundUI(
+      backgroundHex
+    );
+
+
+    if (
+      isConnected()
+    ) {
+
+      setBackgroundControlsEnabled(
+        backgroundSupported
+      );
+    }
+
+
     updatePowerUI(
       source,
       batteryPercent,
@@ -1430,6 +1594,8 @@ async function readControllerStateDirect({
       safety,
 
       firmwareVersion,
+
+      backgroundHex,
 
       message:
         currentMessage
@@ -2339,6 +2505,106 @@ displayToggle.addEventListener(
       displayToggle.disabled =
         false;
     }
+  }
+);
+
+
+// ======================================================
+// BACKGROUND
+// ======================================================
+
+async function setBackground(
+  hex
+) {
+
+  const color =
+    normalizeHexColor(
+      hex
+    );
+
+
+  if (
+    !color
+    ||
+    !backgroundSupported
+  ) {
+
+    return;
+  }
+
+
+  setBackgroundControlsEnabled(
+    false
+  );
+
+
+  log.textContent =
+    `Changing background to #${color}...`;
+
+
+  const state =
+    await sendAndSync(
+
+      `BG:${color}`,
+
+      {
+        updateMessage:
+          false
+      }
+    );
+
+
+  if (
+    state
+  ) {
+
+    log.textContent =
+      state.backgroundHex === color
+        ? `Background #${color}`
+        : "Background change failed";
+  }
+
+
+  if (
+    isConnected()
+  ) {
+
+    setBackgroundControlsEnabled(
+      backgroundSupported
+    );
+  }
+}
+
+
+backgroundSwatches.forEach(
+  button => {
+
+    button.addEventListener(
+
+      "click",
+
+      () => {
+
+        setBackground(
+          button.dataset.color
+        );
+      }
+    );
+  }
+);
+
+
+// "change" ยิงตอนปิดตัวเลือกสี
+// ไม่ใช้ "input" เพื่อไม่ให้ส่ง BLE รัว ๆ
+backgroundColorInput.addEventListener(
+
+  "change",
+
+  () => {
+
+    setBackground(
+      backgroundColorInput.value
+    );
   }
 );
 
