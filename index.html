@@ -420,6 +420,138 @@
     </section>
 
 
+    <!-- ANIMATION -->
+
+    <section
+      id="gifCard"
+      class="card"
+    >
+
+      <div class="section-header">
+
+        <span class="card-title">
+          Pixel GIF
+        </span>
+
+        <span
+          id="gifStatus"
+          class="background-value"
+        >
+          —
+        </span>
+
+      </div>
+
+
+      <div
+        class="mode-toggle"
+        role="group"
+        aria-label="Display mode"
+      >
+
+        <button
+          id="modeTextButton"
+          type="button"
+          class="mode-button"
+          disabled
+        >
+          Text
+        </button>
+
+        <button
+          id="modeGifButton"
+          type="button"
+          class="mode-button"
+          disabled
+        >
+          GIF
+        </button>
+
+      </div>
+
+
+      <div
+        id="gifPreviewBox"
+        class="gif-preview"
+      >
+
+        <img
+          id="gifPreview"
+          class="hidden"
+          alt="GIF preview"
+        >
+
+        <span
+          id="gifPreviewHint"
+          class="gif-preview-hint"
+        >
+          Pick a pixel GIF
+        </span>
+
+      </div>
+
+
+      <p
+        id="gifInfo"
+        class="gif-info"
+      >
+        Best size 80×45 · max 240×135 · max 32 KB
+      </p>
+
+
+      <div class="gif-actions">
+
+        <label class="gif-pick">
+
+          <input
+            id="gifFileInput"
+            type="file"
+            accept="image/gif"
+            disabled
+          >
+
+          <span>Choose GIF</span>
+
+        </label>
+
+
+        <button
+          id="gifUploadButton"
+          type="button"
+          class="gif-upload"
+          disabled
+        >
+          Upload
+        </button>
+
+      </div>
+
+
+      <div
+        id="gifProgress"
+        class="gif-progress hidden"
+      >
+
+        <div
+          id="gifProgressFill"
+          class="gif-progress-fill"
+        ></div>
+
+      </div>
+
+
+      <button
+        id="gifDeleteButton"
+        type="button"
+        class="gif-delete"
+        disabled
+      >
+        Delete GIF from HairClip
+      </button>
+
+    </section>
+
+
     <!-- CONTROLS -->
 
     <section class="card">

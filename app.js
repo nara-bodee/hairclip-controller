@@ -9,6 +9,28 @@ const CHARACTERISTIC_UUID =
   "c7a10002-6c9e-4d5d-a001-123456789abc";
 
 
+// Firmware 1.2.0+: binary GIF upload
+const GIF_DATA_UUID =
+  "c7a10003-6c9e-4d5d-a001-123456789abc";
+
+
+// ต้องตรงกับ GIF_MAX_BYTES ใน firmware
+const GIF_MAX_BYTES =
+  32 * 1024;
+
+
+const GIF_MAX_WIDTH =
+  240;
+
+const GIF_MAX_HEIGHT =
+  135;
+
+
+// ข้อมูลต่อ packet (header 5 bytes)
+const GIF_CHUNK_SIZE =
+  180;
+
+
 // หน้าเว็บอ่าน State ทุก 30 วินาที
 const AUTO_REFRESH_INTERVAL =
   30000;
@@ -22,6 +44,9 @@ let device =
   null;
 
 let characteristic =
+  null;
+
+let gifCharacteristic =
   null;
 
 
@@ -151,6 +176,93 @@ const backgroundValue =
 // จึงต้องปิดปุ่มไว้จนกว่าจะรู้ว่ารองรับ
 let backgroundSupported =
   false;
+
+
+// ======================================================
+// PIXEL GIF
+// ======================================================
+
+const gifStatus =
+  document.getElementById(
+    "gifStatus"
+  );
+
+const modeTextButton =
+  document.getElementById(
+    "modeTextButton"
+  );
+
+const modeGifButton =
+  document.getElementById(
+    "modeGifButton"
+  );
+
+const gifPreviewBox =
+  document.getElementById(
+    "gifPreviewBox"
+  );
+
+const gifPreview =
+  document.getElementById(
+    "gifPreview"
+  );
+
+const gifPreviewHint =
+  document.getElementById(
+    "gifPreviewHint"
+  );
+
+const gifInfo =
+  document.getElementById(
+    "gifInfo"
+  );
+
+const gifFileInput =
+  document.getElementById(
+    "gifFileInput"
+  );
+
+const gifUploadButton =
+  document.getElementById(
+    "gifUploadButton"
+  );
+
+const gifProgress =
+  document.getElementById(
+    "gifProgress"
+  );
+
+const gifProgressFill =
+  document.getElementById(
+    "gifProgressFill"
+  );
+
+const gifDeleteButton =
+  document.getElementById(
+    "gifDeleteButton"
+  );
+
+
+// Firmware 1.2.0+ และเจอ GIF characteristic
+let gifSupported =
+  false;
+
+let gifStored =
+  false;
+
+let gifModeActive =
+  false;
+
+let gifUploading =
+  false;
+
+
+// ไฟล์ที่เลือกและผ่านการตรวจแล้ว
+let selectedGifBytes =
+  null;
+
+let selectedGifUrl =
+  null;
 
 
 // ======================================================
@@ -1016,8 +1128,260 @@ function setControlsEnabled(
     &&
     backgroundSupported
   );
+
+
+  setGifControlsEnabled(
+    enabled
+    &&
+    gifSupported
+  );
 }
 
+
+function setGifControlsEnabled(
+  enabled
+) {
+
+  const ready =
+    enabled
+    &&
+    !gifUploading;
+
+
+  gifFileInput.disabled =
+    !ready;
+
+
+  gifUploadButton.disabled =
+    !ready
+    ||
+    !selectedGifBytes;
+
+
+  modeTextButton.disabled =
+    !ready;
+
+
+  modeGifButton.disabled =
+    !ready
+    ||
+    !gifStored;
+
+
+  gifDeleteButton.disabled =
+    !ready
+    ||
+    !gifStored;
+}
+
+
+function updateGifUI() {
+
+  modeTextButton.classList.toggle(
+    "active",
+    gifSupported
+    &&
+    !gifModeActive
+  );
+
+
+  modeGifButton.classList.toggle(
+    "active",
+    gifSupported
+    &&
+    gifModeActive
+  );
+
+
+  if (
+    !isConnected()
+  ) {
+
+    gifStatus.textContent =
+      "—";
+
+  } else if (
+    !gifSupported
+  ) {
+
+    gifStatus.textContent =
+      "Update firmware";
+
+  } else if (
+    gifModeActive
+  ) {
+
+    gifStatus.textContent =
+      "Playing GIF";
+
+  } else {
+
+    gifStatus.textContent =
+      gifStored
+        ? "Showing text"
+        : "No GIF stored";
+  }
+}
+
+
+function gifErrorMessage(
+  code
+) {
+
+  switch (
+    code
+  ) {
+
+    case "SIZE":
+      return "File too large (max 32 KB)";
+
+    case "MEM":
+      return "HairClip is low on memory";
+
+    case "FORMAT":
+      return "Not a GIF, or larger than 240×135";
+
+    case "DECODE":
+      return "HairClip could not read this GIF";
+
+    case "WRITE":
+      return "Playing, but could not save to flash";
+
+    default:
+      return "Transfer error — please try again";
+  }
+}
+
+
+// ตรวจ GIF จาก header ก่อนส่ง
+function inspectGif(
+  bytes
+) {
+
+  if (
+    bytes.length < 13
+  ) {
+
+    return {
+      error:
+        "File is too small to be a GIF"
+    };
+  }
+
+
+  const signature =
+    String.fromCharCode(
+      ...bytes.subarray(
+        0,
+        6
+      )
+    );
+
+
+  if (
+    signature !== "GIF87a"
+    &&
+    signature !== "GIF89a"
+  ) {
+
+    return {
+      error:
+        "Not a GIF file"
+    };
+  }
+
+
+  const width =
+    bytes[6]
+    |
+    (bytes[7] << 8);
+
+
+  const height =
+    bytes[8]
+    |
+    (bytes[9] << 8);
+
+
+  if (
+    width > GIF_MAX_WIDTH
+    ||
+    height > GIF_MAX_HEIGHT
+  ) {
+
+    return {
+      width,
+      height,
+      error:
+        `${width}×${height} is too big (max ${GIF_MAX_WIDTH}×${GIF_MAX_HEIGHT})`
+    };
+  }
+
+
+  if (
+    bytes.length > GIF_MAX_BYTES
+  ) {
+
+    return {
+      width,
+      height,
+      error:
+        `${formatBytes(bytes.length)} is too large (max 32 KB)`
+    };
+  }
+
+
+  const scale =
+    Math.max(
+      1,
+      Math.min(
+        Math.floor(
+          GIF_MAX_WIDTH / width
+        ),
+        Math.floor(
+          GIF_MAX_HEIGHT / height
+        )
+      )
+    );
+
+
+  return {
+    width,
+    height,
+    scale,
+    error:
+      null
+  };
+}
+
+
+function formatBytes(
+  bytes
+) {
+
+  return bytes < 1024
+    ? `${bytes} B`
+    : `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+
+function setGifProgress(
+  fraction
+) {
+
+  gifProgressFill.style.width =
+    `${Math.round(
+      Math.min(
+        1,
+        Math.max(
+          0,
+          fraction
+        )
+      )
+      *
+      100
+    )}%`;
+}
 
 function setBackgroundControlsEnabled(
   enabled
@@ -1093,6 +1457,12 @@ function updateBackgroundUI(
 
   backgroundValue.textContent =
     `#${hex}`;
+
+
+  gifPreviewBox.style.setProperty(
+    "--preview-bg",
+    `#${hex}`
+  );
 
 
   backgroundColorInput.value =
@@ -1189,6 +1559,19 @@ function setConnectionStatus(
   );
 
 
+  gifSupported =
+    false;
+
+  gifStored =
+    false;
+
+  gifModeActive =
+    false;
+
+
+  updateGifUI();
+
+
   setControlsEnabled(
     false
   );
@@ -1211,6 +1594,9 @@ function setConnectionStatus(
 function clearConnection() {
 
   characteristic =
+    null;
+
+  gifCharacteristic =
     null;
 
 
@@ -1353,6 +1739,22 @@ async function readControllerStateDirect({
       normalizeHexColor(
         parts[12]
       );
+
+
+    const hasGifFields =
+      parts.length >= 15;
+
+
+    const displayModeGif =
+      hasGifFields
+      &&
+      parts[13] === "G";
+
+
+    const gifOnDevice =
+      hasGifFields
+      &&
+      parts[14] === "1";
 
 
     // ==================================================
@@ -1531,6 +1933,35 @@ async function readControllerStateDirect({
     }
 
 
+    gifSupported =
+      hasGifFields
+      &&
+      Boolean(
+        gifCharacteristic
+      );
+
+
+    gifStored =
+      gifOnDevice;
+
+
+    gifModeActive =
+      displayModeGif;
+
+
+    updateGifUI();
+
+
+    if (
+      isConnected()
+    ) {
+
+      setGifControlsEnabled(
+        gifSupported
+      );
+    }
+
+
     updatePowerUI(
       source,
       batteryPercent,
@@ -1596,6 +2027,11 @@ async function readControllerStateDirect({
       firmwareVersion,
 
       backgroundHex,
+
+      displayModeGif,
+
+      gifStored:
+        gifOnDevice,
 
       message:
         currentMessage
@@ -1761,6 +2197,21 @@ async function connectToDevice() {
     await service.getCharacteristic(
       CHARACTERISTIC_UUID
     );
+
+
+  // Firmware เก่าไม่มี characteristic นี้
+  try {
+
+    gifCharacteristic =
+      await service.getCharacteristic(
+        GIF_DATA_UUID
+      );
+
+  } catch {
+
+    gifCharacteristic =
+      null;
+  }
 
 
   setConnectionStatus(
@@ -1975,6 +2426,9 @@ function disconnectHairClip() {
 function handleDisconnected() {
 
   characteristic =
+    null;
+
+  gifCharacteristic =
     null;
 
 
@@ -2604,6 +3058,620 @@ backgroundColorInput.addEventListener(
 
     setBackground(
       backgroundColorInput.value
+    );
+  }
+);
+
+
+// ======================================================
+// PIXEL GIF
+// ======================================================
+
+gifFileInput.addEventListener(
+
+  "change",
+
+  async () => {
+
+    const file =
+      gifFileInput.files?.[0];
+
+
+    selectedGifBytes =
+      null;
+
+
+    if (
+      selectedGifUrl
+    ) {
+
+      URL.revokeObjectURL(
+        selectedGifUrl
+      );
+
+
+      selectedGifUrl =
+        null;
+    }
+
+
+    gifPreview.classList.add(
+      "hidden"
+    );
+
+    gifPreviewHint.classList.remove(
+      "hidden"
+    );
+
+    gifInfo.classList.remove(
+      "error"
+    );
+
+
+    if (
+      !file
+    ) {
+
+      setGifControlsEnabled(
+        isConnected()
+        &&
+        gifSupported
+      );
+
+      return;
+    }
+
+
+    const bytes =
+      new Uint8Array(
+        await file.arrayBuffer()
+      );
+
+
+    const info =
+      inspectGif(
+        bytes
+      );
+
+
+    if (
+      info.error
+    ) {
+
+      gifInfo.textContent =
+        info.error;
+
+
+      gifInfo.classList.add(
+        "error"
+      );
+
+    } else {
+
+      selectedGifBytes =
+        bytes;
+
+
+      selectedGifUrl =
+        URL.createObjectURL(
+          file
+        );
+
+
+      gifPreview.src =
+        selectedGifUrl;
+
+
+      // แสดงขนาดจริงบนจอ 240×135
+      gifPreview.style.width =
+        `${(info.width * info.scale / GIF_MAX_WIDTH) * 100}%`;
+
+
+      gifPreview.classList.remove(
+        "hidden"
+      );
+
+      gifPreviewHint.classList.add(
+        "hidden"
+      );
+
+
+      gifInfo.textContent =
+        `${info.width}×${info.height} · ${formatBytes(bytes.length)} · shown ×${info.scale}`;
+    }
+
+
+    setGifControlsEnabled(
+      isConnected()
+      &&
+      gifSupported
+    );
+  }
+);
+
+
+async function uploadGif(
+  bytes
+) {
+
+  return enqueueBleOperation(
+
+    async () => {
+
+      const writePacket =
+        packet =>
+          gifCharacteristic.writeValueWithResponse
+            ? gifCharacteristic.writeValueWithResponse(
+                packet
+              )
+            : gifCharacteristic.writeValue(
+                packet
+              );
+
+
+      const readStatus =
+        async () => {
+
+          const value =
+            await gifCharacteristic.readValue();
+
+
+          const [
+            state,
+            received,
+            size,
+            error
+          ] =
+            new TextDecoder()
+              .decode(
+                value
+              )
+              .split(
+                ","
+              );
+
+
+          return {
+            state,
+            received:
+              Number(
+                received
+              ),
+            size:
+              Number(
+                size
+              ),
+            error:
+              (error || "").trim()
+          };
+        };
+
+
+      const startTime =
+        performance.now();
+
+
+      try {
+
+        // BEGIN
+        const begin =
+          new Uint8Array(
+            5
+          );
+
+
+        begin[0] =
+          0x01;
+
+
+        new DataView(
+          begin.buffer
+        ).setUint32(
+          1,
+          bytes.length,
+          true
+        );
+
+
+        await writePacket(
+          begin
+        );
+
+
+        let status =
+          await readStatus();
+
+
+        if (
+          status.state !== "RX"
+        ) {
+
+          throw new Error(
+            gifErrorMessage(
+              status.error
+            )
+          );
+        }
+
+
+        // DATA
+        for (
+          let offset = 0;
+          offset < bytes.length;
+          offset += GIF_CHUNK_SIZE
+        ) {
+
+          if (
+            !isConnected()
+          ) {
+
+            throw new Error(
+              "HairClip disconnected"
+            );
+          }
+
+
+          const chunk =
+            bytes.subarray(
+              offset,
+              offset + GIF_CHUNK_SIZE
+            );
+
+
+          const packet =
+            new Uint8Array(
+              5 + chunk.length
+            );
+
+
+          packet[0] =
+            0x02;
+
+
+          new DataView(
+            packet.buffer
+          ).setUint32(
+            1,
+            offset,
+            true
+          );
+
+
+          packet.set(
+            chunk,
+            5
+          );
+
+
+          await writePacket(
+            packet
+          );
+
+
+          setGifProgress(
+            (offset + chunk.length)
+            /
+            bytes.length
+          );
+        }
+
+
+        // END
+        await writePacket(
+          Uint8Array.of(
+            0x03
+          )
+        );
+
+
+        // รอ HairClip บันทึกไฟล์
+        for (
+          let attempt = 0;
+          attempt < 40;
+          attempt++
+        ) {
+
+          status =
+            await readStatus();
+
+
+          if (
+            status.state === "OK"
+            ||
+            status.state === "ERR"
+          ) {
+
+            break;
+          }
+
+
+          await wait(
+            100
+          );
+        }
+
+
+        if (
+          status.state === "ERR"
+          &&
+          status.error !== "WRITE"
+        ) {
+
+          throw new Error(
+            gifErrorMessage(
+              status.error
+            )
+          );
+        }
+
+
+        if (
+          status.state !== "OK"
+          &&
+          status.state !== "ERR"
+        ) {
+
+          throw new Error(
+            "HairClip did not confirm the upload"
+          );
+        }
+
+
+        const seconds =
+          (performance.now() - startTime)
+          /
+          1000;
+
+
+        const state =
+          await readControllerStateDirect({
+            updateMessage:
+              false,
+            silent:
+              true
+          });
+
+
+        return {
+          state,
+          seconds,
+          warning:
+            status.state === "ERR"
+              ? gifErrorMessage(
+                  status.error
+                )
+              : null
+        };
+
+      } catch (error) {
+
+        // บอก HairClip ให้ทิ้งข้อมูลที่ค้าง
+        if (
+          isConnected()
+        ) {
+
+          try {
+
+            await writePacket(
+              Uint8Array.of(
+                0x04
+              )
+            );
+
+          } catch {}
+        }
+
+
+        throw error;
+      }
+    }
+  );
+}
+
+
+gifUploadButton.addEventListener(
+
+  "click",
+
+  async () => {
+
+    if (
+      !selectedGifBytes
+      ||
+      !gifCharacteristic
+    ) {
+
+      return;
+    }
+
+
+    const bytes =
+      selectedGifBytes;
+
+
+    gifUploading =
+      true;
+
+
+    setGifControlsEnabled(
+      false
+    );
+
+
+    setGifProgress(
+      0
+    );
+
+
+    gifProgress.classList.remove(
+      "hidden"
+    );
+
+
+    log.textContent =
+      `Uploading GIF (${formatBytes(bytes.length)})...`;
+
+
+    try {
+
+      const result =
+        await uploadGif(
+          bytes
+        );
+
+
+      const speed =
+        bytes.length
+        /
+        1024
+        /
+        Math.max(
+          result.seconds,
+          0.1
+        );
+
+
+      log.textContent =
+        result.warning
+          ? result.warning
+          : `GIF uploaded in ${result.seconds.toFixed(1)} s (${speed.toFixed(1)} KB/s)`;
+
+    } catch (error) {
+
+      console.error(
+        "GIF upload failed:",
+        error
+      );
+
+
+      log.textContent =
+        `GIF upload failed: ${error.message}`;
+
+    } finally {
+
+      gifUploading =
+        false;
+
+
+      gifProgress.classList.add(
+        "hidden"
+      );
+
+
+      setGifControlsEnabled(
+        isConnected()
+        &&
+        gifSupported
+      );
+    }
+  }
+);
+
+
+async function setDisplayModeRequest(
+  gif
+) {
+
+  setGifControlsEnabled(
+    false
+  );
+
+
+  const state =
+    await sendAndSync(
+
+      gif
+        ? "MODE:GIF"
+        : "MODE:TEXT",
+
+      {
+        updateMessage:
+          false
+      }
+    );
+
+
+  if (
+    state
+  ) {
+
+    log.textContent =
+      state.displayModeGif
+        ? "Showing GIF"
+        : "Showing text";
+  }
+
+
+  setGifControlsEnabled(
+    isConnected()
+    &&
+    gifSupported
+  );
+}
+
+
+modeTextButton.addEventListener(
+  "click",
+  () => setDisplayModeRequest(
+    false
+  )
+);
+
+
+modeGifButton.addEventListener(
+  "click",
+  () => setDisplayModeRequest(
+    true
+  )
+);
+
+
+gifDeleteButton.addEventListener(
+
+  "click",
+
+  async () => {
+
+    if (
+      !confirm(
+        "Delete the GIF stored on HairClip?"
+      )
+    ) {
+
+      return;
+    }
+
+
+    setGifControlsEnabled(
+      false
+    );
+
+
+    const state =
+      await sendAndSync(
+
+        "GIF:DELETE",
+
+        {
+          updateMessage:
+            false
+        }
+      );
+
+
+    if (
+      state
+    ) {
+
+      log.textContent =
+        "GIF deleted";
+    }
+
+
+    setGifControlsEnabled(
+      isConnected()
+      &&
+      gifSupported
     );
   }
 );

@@ -13,12 +13,15 @@
 
 #include <math.h>
 
+#include <LittleFS.h>
+#include <AnimatedGIF.h>
+
 
 // ======================================================
 // VERSION
 // ======================================================
 
-#define FIRMWARE_VERSION "1.1.0"
+#define FIRMWARE_VERSION "1.2.0"
 
 
 // ======================================================
@@ -99,6 +102,123 @@ uint16_t backgroundColor =
 
 uint16_t foregroundColor =
   TFT_WHITE;
+
+
+// ======================================================
+// GIF ANIMATION
+// ======================================================
+
+enum DisplayMode {
+  MODE_TEXT,
+  MODE_GIF
+};
+
+
+DisplayMode displayMode =
+  MODE_TEXT;
+
+
+const char *GIF_PATH =
+  "/anim.gif";
+
+const char *GIF_TEMP_PATH =
+  "/anim.tmp";
+
+
+// Pixel GIF ควรเล็ก (2–10KB)
+// จำกัดไว้เพื่อไม่ให้ RAM หมด
+const uint32_t GIF_MAX_BYTES =
+  32 * 1024;
+
+
+AnimatedGIF gif;
+
+
+bool fsReady =
+  false;
+
+bool gifReady =
+  false;
+
+
+uint8_t *gifData =
+  nullptr;
+
+uint32_t gifDataSize =
+  0;
+
+
+int gifScale =
+  1;
+
+int gifOffsetX =
+  0;
+
+int gifOffsetY =
+  0;
+
+int gifCanvasWidth =
+  0;
+
+int gifCanvasHeight =
+  0;
+
+
+unsigned long gifNextFrameAt =
+  0;
+
+
+// เฟรมก่อนหน้า (สำหรับ disposal 2 = ล้างพื้นที่ก่อนเฟรมถัดไป)
+int gifPrevX =
+  0;
+
+int gifPrevY =
+  0;
+
+int gifPrevWidth =
+  0;
+
+int gifPrevHeight =
+  0;
+
+uint8_t gifPrevDisposal =
+  0;
+
+
+uint16_t gifLineBuffer[240];
+
+
+// ------------------------------------------------------
+// GIF UPLOAD
+// BLE task รับข้อมูลลง RAM
+// loop() เป็นคนเขียนไฟล์
+// ------------------------------------------------------
+
+enum UploadState {
+  UPLOAD_IDLE,
+  UPLOAD_RECEIVING,
+  UPLOAD_SAVING,
+  UPLOAD_DONE,
+  UPLOAD_ERROR
+};
+
+
+volatile UploadState uploadState =
+  UPLOAD_IDLE;
+
+
+uint8_t *uploadBuffer =
+  nullptr;
+
+uint32_t uploadSize =
+  0;
+
+uint32_t uploadReceived =
+  0;
+
+
+String uploadError =
+  "";
 
 
 // ======================================================
@@ -241,10 +361,16 @@ Preferences preferences;
 #define CHARACTERISTIC_UUID \
   "c7a10002-6c9e-4d5d-a001-123456789abc"
 
+// Binary GIF upload
+#define GIF_DATA_UUID \
+  "c7a10003-6c9e-4d5d-a001-123456789abc"
+
 
 SemaphoreHandle_t commandMutex;
 
 SemaphoreHandle_t stateMutex;
+
+SemaphoreHandle_t uploadMutex;
 
 
 String pendingCommand =
@@ -2114,6 +2240,1500 @@ void updatePowerReading() {
 
 
 // ======================================================
+// GIF PLAYER
+// ======================================================
+
+// AnimatedGIF ส่งมาทีละบรรทัด
+// palette เป็น RGB565 big-endian
+// ส่งตรงเข้าจอได้เลย (swapBytes = false)
+void gifDraw(
+  GIFDRAW *pDraw
+) {
+
+  // เริ่มเฟรมใหม่
+  if (
+    pDraw->y == 0
+  ) {
+
+    // Disposal 2 ของเฟรมก่อน = คืนพื้นหลังตรงนั้น
+    if (
+      gifPrevDisposal == 2
+      &&
+      gifPrevWidth > 0
+      &&
+      gifPrevHeight > 0
+    ) {
+
+      const int clearWidth =
+        min(
+          gifPrevWidth,
+          gifCanvasWidth - gifPrevX
+        );
+
+      const int clearHeight =
+        min(
+          gifPrevHeight,
+          gifCanvasHeight - gifPrevY
+        );
+
+
+      if (
+        clearWidth > 0
+        &&
+        clearHeight > 0
+      ) {
+
+        // fillRect ใช้สีปกติ (ไม่ swap)
+        tft.fillRect(
+          gifOffsetX + gifPrevX * gifScale,
+          gifOffsetY + gifPrevY * gifScale,
+          clearWidth * gifScale,
+          clearHeight * gifScale,
+          backgroundColor
+        );
+      }
+    }
+
+
+    gifPrevX =
+      pDraw->iX;
+
+    gifPrevY =
+      pDraw->iY;
+
+    gifPrevWidth =
+      pDraw->iWidth;
+
+    gifPrevHeight =
+      pDraw->iHeight;
+
+    gifPrevDisposal =
+      pDraw->ucDisposalMethod;
+  }
+
+
+  const int canvasY =
+    pDraw->iY
+    +
+    pDraw->y;
+
+
+  if (
+    canvasY >= gifCanvasHeight
+  ) {
+
+    return;
+  }
+
+
+  int width =
+    pDraw->iWidth;
+
+
+  if (
+    pDraw->iX + width >
+    gifCanvasWidth
+  ) {
+
+    width =
+      gifCanvasWidth
+      -
+      pDraw->iX;
+  }
+
+
+  if (
+    width <= 0
+  ) {
+
+    return;
+  }
+
+
+  const uint8_t *source =
+    pDraw->pPixels;
+
+  const uint16_t *palette =
+    pDraw->pPalette;
+
+
+  const bool hasTransparency =
+    pDraw->ucHasTransparency;
+
+  const uint8_t transparent =
+    pDraw->ucTransparent;
+
+
+  const int screenY =
+    gifOffsetY
+    +
+    canvasY
+    *
+    gifScale;
+
+
+  const int maxPixels =
+    sizeof(gifLineBuffer)
+    /
+    sizeof(gifLineBuffer[0]);
+
+
+  int sourceX =
+    0;
+
+
+  while (
+    sourceX < width
+  ) {
+
+    // ช่องโปร่งใส = เห็นภาพที่อยู่ข้างใต้
+    if (
+      hasTransparency
+      &&
+      source[sourceX] == transparent
+    ) {
+
+      sourceX++;
+
+      continue;
+    }
+
+
+    const int runStart =
+      sourceX;
+
+
+    int outputCount =
+      0;
+
+
+    while (
+      sourceX < width
+      &&
+      outputCount + gifScale <= maxPixels
+    ) {
+
+      const uint8_t index =
+        source[sourceX];
+
+
+      if (
+        hasTransparency
+        &&
+        index == transparent
+      ) {
+
+        break;
+      }
+
+
+      const uint16_t color =
+        palette[index];
+
+
+      for (
+        int scaleX = 0;
+        scaleX < gifScale;
+        scaleX++
+      ) {
+
+        gifLineBuffer[outputCount++] =
+          color;
+      }
+
+
+      sourceX++;
+    }
+
+
+    if (
+      outputCount == 0
+    ) {
+
+      continue;
+    }
+
+
+    const int screenX =
+      gifOffsetX
+      +
+      (
+        pDraw->iX
+        +
+        runStart
+      )
+      *
+      gifScale;
+
+
+    for (
+      int scaleY = 0;
+      scaleY < gifScale;
+      scaleY++
+    ) {
+
+      tft.pushImage(
+        screenX,
+        screenY + scaleY,
+        outputCount,
+        1,
+        gifLineBuffer
+      );
+    }
+  }
+}
+
+
+// ------------------------------------------------------
+
+bool openGifBuffer(
+  uint8_t *data,
+  uint32_t size
+) {
+
+  gif.close();
+
+
+  gifReady =
+    false;
+
+
+  if (
+    !data
+    ||
+    size == 0
+  ) {
+
+    return false;
+  }
+
+
+  if (
+    !gif.open(
+      data,
+      size,
+      gifDraw
+    )
+  ) {
+
+    return false;
+  }
+
+
+  const int width =
+    gif.getCanvasWidth();
+
+  const int height =
+    gif.getCanvasHeight();
+
+
+  if (
+    width <= 0
+    ||
+    height <= 0
+    ||
+    width > tft.width()
+    ||
+    height > tft.height()
+  ) {
+
+    gif.close();
+
+    return false;
+  }
+
+
+  gifScale =
+    min(
+      tft.width() / width,
+      tft.height() / height
+    );
+
+
+  if (
+    gifScale < 1
+  ) {
+
+    gifScale =
+      1;
+  }
+
+
+  gifCanvasWidth =
+    width;
+
+  gifCanvasHeight =
+    height;
+
+
+  gifOffsetX =
+    (
+      tft.width()
+      -
+      width * gifScale
+    )
+    /
+    2;
+
+
+  gifOffsetY =
+    (
+      tft.height()
+      -
+      height * gifScale
+    )
+    /
+    2;
+
+
+  gifData =
+    data;
+
+  gifDataSize =
+    size;
+
+
+  gifNextFrameAt =
+    0;
+
+
+  gifPrevDisposal =
+    0;
+
+
+  gifReady =
+    true;
+
+
+  return true;
+}
+
+
+// ------------------------------------------------------
+
+void loadGifFromFlash() {
+
+  if (
+    !fsReady
+    ||
+    !LittleFS.exists(
+      GIF_PATH
+    )
+  ) {
+
+    return;
+  }
+
+
+  fs::File file =
+    LittleFS.open(
+      GIF_PATH,
+      "r"
+    );
+
+
+  if (
+    !file
+  ) {
+
+    return;
+  }
+
+
+  const uint32_t size =
+    file.size();
+
+
+  if (
+    size == 0
+    ||
+    size > GIF_MAX_BYTES
+  ) {
+
+    file.close();
+
+    return;
+  }
+
+
+  uint8_t *buffer =
+    (uint8_t *) malloc(
+      size
+    );
+
+
+  if (
+    !buffer
+  ) {
+
+    file.close();
+
+    return;
+  }
+
+
+  const size_t readBytes =
+    file.read(
+      buffer,
+      size
+    );
+
+
+  file.close();
+
+
+  if (
+    readBytes != size
+    ||
+    !openGifBuffer(
+      buffer,
+      size
+    )
+  ) {
+
+    free(
+      buffer
+    );
+
+
+    debugLine(
+      "Stored GIF invalid"
+    );
+  }
+}
+
+
+// ------------------------------------------------------
+
+void setDisplayMode(
+  DisplayMode mode,
+  bool save
+) {
+
+  // ไม่มี GIF = กลับไปโหมดข้อความ
+  if (
+    mode == MODE_GIF
+    &&
+    !gifReady
+  ) {
+
+    mode =
+      MODE_TEXT;
+  }
+
+
+  if (
+    xSemaphoreTake(
+      stateMutex,
+      pdMS_TO_TICKS(100)
+    )
+    ==
+    pdTRUE
+  ) {
+
+    displayMode =
+      mode;
+
+
+    xSemaphoreGive(
+      stateMutex
+    );
+
+  } else {
+
+    displayMode =
+      mode;
+  }
+
+
+  if (
+    save
+  ) {
+
+    preferences.putUChar(
+      "mode",
+      mode == MODE_GIF
+        ? 1
+        : 0
+    );
+  }
+
+
+  tft.fillScreen(
+    backgroundColor
+  );
+
+
+  if (
+    mode == MODE_GIF
+  ) {
+
+    gif.reset();
+
+
+    gifNextFrameAt =
+      0;
+
+
+    gifPrevDisposal =
+      0;
+
+  } else {
+
+    x =
+      scrollEnabled
+        ? sprite.width()
+        : (
+            sprite.width()
+            -
+            textWidth
+          )
+          /
+          2;
+  }
+}
+
+
+// ------------------------------------------------------
+
+void serviceGif() {
+
+  if (
+    !gifReady
+  ) {
+
+    return;
+  }
+
+
+  if (
+    (long) (
+      millis()
+      -
+      gifNextFrameAt
+    )
+    <
+    0
+  ) {
+
+    return;
+  }
+
+
+  int delayMs =
+    0;
+
+
+  tft.setSwapBytes(
+    false
+  );
+
+
+  tft.startWrite();
+
+
+  const int result =
+    gif.playFrame(
+      false,
+      &delayMs
+    );
+
+
+  tft.endWrite();
+
+
+  if (
+    result < 0
+  ) {
+
+    debugLine(
+      "GIF decode error"
+    );
+
+
+    gif.close();
+
+
+    gifReady =
+      false;
+
+
+    setDisplayMode(
+      MODE_TEXT,
+      false
+    );
+
+
+    return;
+  }
+
+
+  // จบรอบ = เล่นใหม่
+  if (
+    result == 0
+  ) {
+
+    gif.reset();
+  }
+
+
+  // เหมือนเบราว์เซอร์: delay <= 10ms ใช้ 100ms
+  if (
+    delayMs <= 10
+  ) {
+
+    delayMs =
+      100;
+  }
+
+
+  gifNextFrameAt =
+    millis()
+    +
+    delayMs;
+}
+
+
+// ------------------------------------------------------
+
+void deleteGif() {
+
+  gif.close();
+
+
+  gifReady =
+    false;
+
+
+  if (
+    gifData
+  ) {
+
+    free(
+      gifData
+    );
+
+
+    gifData =
+      nullptr;
+  }
+
+
+  gifDataSize =
+    0;
+
+
+  if (
+    fsReady
+  ) {
+
+    LittleFS.remove(
+      GIF_PATH
+    );
+  }
+
+
+  setDisplayMode(
+    MODE_TEXT,
+    true
+  );
+}
+
+
+// ======================================================
+// GIF UPLOAD
+// ======================================================
+
+uint32_t readUint32LE(
+  const uint8_t *bytes
+) {
+
+  return
+    (uint32_t) bytes[0]
+    |
+    ((uint32_t) bytes[1] << 8)
+    |
+    ((uint32_t) bytes[2] << 16)
+    |
+    ((uint32_t) bytes[3] << 24);
+}
+
+
+// ต้องถือ uploadMutex ก่อนเรียก
+void clearUploadBufferUnsafe() {
+
+  if (
+    uploadBuffer
+  ) {
+
+    free(
+      uploadBuffer
+    );
+
+
+    uploadBuffer =
+      nullptr;
+  }
+
+
+  uploadSize =
+    0;
+
+  uploadReceived =
+    0;
+}
+
+
+// ต้องถือ uploadMutex ก่อนเรียก
+void setUploadErrorUnsafe(
+  const char *code
+) {
+
+  clearUploadBufferUnsafe();
+
+
+  uploadError =
+    code;
+
+
+  uploadState =
+    UPLOAD_ERROR;
+}
+
+
+// เรียกตอน BLE หลุดกลางทาง
+void abortGifUpload() {
+
+  if (
+    xSemaphoreTake(
+      uploadMutex,
+      pdMS_TO_TICKS(200)
+    )
+    !=
+    pdTRUE
+  ) {
+
+    return;
+  }
+
+
+  if (
+    uploadState ==
+    UPLOAD_RECEIVING
+  ) {
+
+    clearUploadBufferUnsafe();
+
+
+    uploadError =
+      "";
+
+
+    uploadState =
+      UPLOAD_IDLE;
+  }
+
+
+  xSemaphoreGive(
+    uploadMutex
+  );
+}
+
+
+// ------------------------------------------------------
+
+bool isValidGifHeader(
+  const uint8_t *data,
+  uint32_t size
+) {
+
+  if (
+    size < 13
+  ) {
+
+    return false;
+  }
+
+
+  if (
+    memcmp(
+      data,
+      "GIF87a",
+      6
+    )
+    !=
+    0
+    &&
+    memcmp(
+      data,
+      "GIF89a",
+      6
+    )
+    !=
+    0
+  ) {
+
+    return false;
+  }
+
+
+  const int width =
+    data[6]
+    |
+    (data[7] << 8);
+
+
+  const int height =
+    data[8]
+    |
+    (data[9] << 8);
+
+
+  return
+    width > 0
+    &&
+    height > 0
+    &&
+    width <= tft.width()
+    &&
+    height <= tft.height();
+}
+
+
+// ------------------------------------------------------
+
+bool writeGifFile(
+  const uint8_t *data,
+  uint32_t size
+) {
+
+  if (
+    !fsReady
+  ) {
+
+    return false;
+  }
+
+
+  LittleFS.remove(
+    GIF_TEMP_PATH
+  );
+
+
+  fs::File file =
+    LittleFS.open(
+      GIF_TEMP_PATH,
+      "w"
+    );
+
+
+  if (
+    !file
+  ) {
+
+    return false;
+  }
+
+
+  const size_t written =
+    file.write(
+      data,
+      size
+    );
+
+
+  file.close();
+
+
+  if (
+    written != size
+  ) {
+
+    LittleFS.remove(
+      GIF_TEMP_PATH
+    );
+
+
+    return false;
+  }
+
+
+  LittleFS.remove(
+    GIF_PATH
+  );
+
+
+  return LittleFS.rename(
+    GIF_TEMP_PATH,
+    GIF_PATH
+  );
+}
+
+
+// ------------------------------------------------------
+// เรียกจาก loop()
+// ------------------------------------------------------
+
+void processGifUpload() {
+
+  if (
+    uploadState !=
+    UPLOAD_SAVING
+  ) {
+
+    return;
+  }
+
+
+  uint8_t *buffer =
+    nullptr;
+
+  uint32_t size =
+    0;
+
+
+  if (
+    xSemaphoreTake(
+      uploadMutex,
+      pdMS_TO_TICKS(100)
+    )
+    !=
+    pdTRUE
+  ) {
+
+    return;
+  }
+
+
+  if (
+    uploadState ==
+    UPLOAD_SAVING
+  ) {
+
+    buffer =
+      uploadBuffer;
+
+    size =
+      uploadSize;
+
+
+    // loop() เป็นเจ้าของ buffer แล้ว
+    uploadBuffer =
+      nullptr;
+  }
+
+
+  xSemaphoreGive(
+    uploadMutex
+  );
+
+
+  if (
+    !buffer
+  ) {
+
+    return;
+  }
+
+
+  const char *error =
+    nullptr;
+
+
+  uint8_t *oldData =
+    gifData;
+
+  const uint32_t oldSize =
+    gifDataSize;
+
+
+  if (
+    !isValidGifHeader(
+      buffer,
+      size
+    )
+  ) {
+
+    error =
+      "FORMAT";
+
+  } else if (
+    !openGifBuffer(
+      buffer,
+      size
+    )
+  ) {
+
+    error =
+      "DECODE";
+
+
+    // เปิด GIF เดิมกลับมา
+    if (
+      oldData
+      &&
+      !openGifBuffer(
+        oldData,
+        oldSize
+      )
+    ) {
+
+      free(
+        oldData
+      );
+
+
+      gifData =
+        nullptr;
+
+      gifDataSize =
+        0;
+    }
+
+
+    if (
+      !gifReady
+      &&
+      displayMode == MODE_GIF
+    ) {
+
+      setDisplayMode(
+        MODE_TEXT,
+        false
+      );
+    }
+
+  } else {
+
+    // ใช้ GIF ใหม่แล้ว
+    if (
+      oldData
+      &&
+      oldData != buffer
+    ) {
+
+      free(
+        oldData
+      );
+    }
+
+
+    if (
+      !writeGifFile(
+        buffer,
+        size
+      )
+    ) {
+
+      // ยังเล่นได้ แต่รีบูตแล้วหาย
+      error =
+        "WRITE";
+    }
+
+
+    setDisplayMode(
+      MODE_GIF,
+      true
+    );
+  }
+
+
+  if (
+    error
+    &&
+    gifData != buffer
+  ) {
+
+    free(
+      buffer
+    );
+  }
+
+
+  if (
+    xSemaphoreTake(
+      uploadMutex,
+      pdMS_TO_TICKS(100)
+    )
+    ==
+    pdTRUE
+  ) {
+
+    uploadSize =
+      size;
+
+    uploadReceived =
+      size;
+
+
+    if (
+      error
+    ) {
+
+      uploadError =
+        error;
+
+
+      uploadState =
+        UPLOAD_ERROR;
+
+    } else {
+
+      uploadError =
+        "";
+
+
+      uploadState =
+        UPLOAD_DONE;
+    }
+
+
+    xSemaphoreGive(
+      uploadMutex
+    );
+  }
+
+
+  debugLine(
+    error
+      ? String("GIF upload failed: ") + error
+      : String("GIF saved")
+  );
+}
+
+
+// ======================================================
+// GIF DATA CALLBACK
+//
+// Packet (binary):
+// 0x01 BEGIN  + uint32 size (LE)
+// 0x02 DATA   + uint32 offset (LE) + bytes
+// 0x03 END
+// 0x04 ABORT
+//
+// Read: STATE,received,size,error
+// STATE = IDLE | RX | SAVE | OK | ERR
+// ======================================================
+
+class GifDataCallbacks :
+  public BLECharacteristicCallbacks {
+
+  void onWrite(
+    BLECharacteristic *pCharacteristic
+  ) override {
+
+    uint8_t *data =
+      pCharacteristic->getData();
+
+    const size_t length =
+      pCharacteristic->getLength();
+
+
+    if (
+      !data
+      ||
+      length < 1
+    ) {
+
+      return;
+    }
+
+
+    if (
+      xSemaphoreTake(
+        uploadMutex,
+        pdMS_TO_TICKS(200)
+      )
+      !=
+      pdTRUE
+    ) {
+
+      return;
+    }
+
+
+    const uint8_t type =
+      data[0];
+
+
+    if (
+      uploadState ==
+      UPLOAD_SAVING
+    ) {
+
+      // กำลังบันทึก ไม่รับคำสั่งใหม่
+
+    } else if (
+      type == 0x01
+    ) {
+
+      clearUploadBufferUnsafe();
+
+
+      uploadError =
+        "";
+
+
+      if (
+        length < 5
+      ) {
+
+        setUploadErrorUnsafe(
+          "PACKET"
+        );
+
+      } else {
+
+        const uint32_t size =
+          readUint32LE(
+            data + 1
+          );
+
+
+        if (
+          size < 13
+          ||
+          size > GIF_MAX_BYTES
+        ) {
+
+          setUploadErrorUnsafe(
+            "SIZE"
+          );
+
+        } else if (
+          ESP.getMaxAllocHeap()
+          <
+          size + 16 * 1024
+        ) {
+
+          setUploadErrorUnsafe(
+            "MEM"
+          );
+
+        } else {
+
+          uploadBuffer =
+            (uint8_t *) malloc(
+              size
+            );
+
+
+          if (
+            !uploadBuffer
+          ) {
+
+            setUploadErrorUnsafe(
+              "MEM"
+            );
+
+          } else {
+
+            uploadSize =
+              size;
+
+            uploadReceived =
+              0;
+
+            uploadState =
+              UPLOAD_RECEIVING;
+          }
+        }
+      }
+
+    } else if (
+      type == 0x02
+    ) {
+
+      if (
+        uploadState ==
+        UPLOAD_RECEIVING
+      ) {
+
+        if (
+          length < 5
+        ) {
+
+          setUploadErrorUnsafe(
+            "PACKET"
+          );
+
+        } else {
+
+          const uint32_t offset =
+            readUint32LE(
+              data + 1
+            );
+
+          const uint32_t payload =
+            length - 5;
+
+
+          if (
+            offset !=
+            uploadReceived
+          ) {
+
+            setUploadErrorUnsafe(
+              "SEQ"
+            );
+
+          } else if (
+            offset + payload >
+            uploadSize
+          ) {
+
+            setUploadErrorUnsafe(
+              "OVERFLOW"
+            );
+
+          } else {
+
+            memcpy(
+              uploadBuffer + offset,
+              data + 5,
+              payload
+            );
+
+
+            uploadReceived +=
+              payload;
+          }
+        }
+      }
+
+    } else if (
+      type == 0x03
+    ) {
+
+      if (
+        uploadState ==
+        UPLOAD_RECEIVING
+      ) {
+
+        if (
+          uploadReceived !=
+          uploadSize
+        ) {
+
+          setUploadErrorUnsafe(
+            "SHORT"
+          );
+
+        } else {
+
+          uploadState =
+            UPLOAD_SAVING;
+        }
+      }
+
+    } else if (
+      type == 0x04
+    ) {
+
+      clearUploadBufferUnsafe();
+
+
+      uploadError =
+        "";
+
+
+      uploadState =
+        UPLOAD_IDLE;
+    }
+
+
+    xSemaphoreGive(
+      uploadMutex
+    );
+  }
+
+
+  void onRead(
+    BLECharacteristic *pCharacteristic
+  ) override {
+
+    String status;
+
+
+    if (
+      xSemaphoreTake(
+        uploadMutex,
+        pdMS_TO_TICKS(100)
+      )
+      ==
+      pdTRUE
+    ) {
+
+      const char *stateCode =
+        "IDLE";
+
+
+      switch (
+        uploadState
+      ) {
+
+        case UPLOAD_RECEIVING:
+          stateCode = "RX";
+          break;
+
+        case UPLOAD_SAVING:
+          stateCode = "SAVE";
+          break;
+
+        case UPLOAD_DONE:
+          stateCode = "OK";
+          break;
+
+        case UPLOAD_ERROR:
+          stateCode = "ERR";
+          break;
+
+        default:
+          break;
+      }
+
+
+      status =
+        String(
+          stateCode
+        )
+        +
+        ","
+        +
+        String(
+          uploadReceived
+        )
+        +
+        ","
+        +
+        String(
+          uploadSize
+        )
+        +
+        ","
+        +
+        uploadError;
+
+
+      xSemaphoreGive(
+        uploadMutex
+      );
+
+    } else {
+
+      status =
+        "BUSY,0,0,";
+    }
+
+
+    pCharacteristic->setValue(
+      status.c_str()
+    );
+  }
+};
+
+
+// ======================================================
 // BLE CALLBACK
 // ======================================================
 
@@ -2391,6 +4011,8 @@ class CommandCallbacks :
     // 10 safety
     // 11 firmware
     // 12 background RRGGBB
+    // 13 display mode (T / G)
+    // 14 GIF stored (1 / 0)
     //
     // ==================================================
 
@@ -2471,6 +4093,22 @@ class CommandCallbacks :
       +
       backgroundHex
       +
+      ","
+      +
+      (
+        displayMode == MODE_GIF
+          ? "G"
+          : "T"
+      )
+      +
+      ","
+      +
+      (
+        gifReady
+          ? "1"
+          : "0"
+      )
+      +
       "\n"
       +
       currentMessage;
@@ -2507,6 +4145,9 @@ class ServerCallbacks :
     debugLine(
       "BLE disconnected"
     );
+
+
+    abortGifUpload();
 
 
     pServer
@@ -3043,6 +4684,25 @@ void applyBackground(
   tft.fillScreen(
     newBackground
   );
+
+
+  // วาด GIF ใหม่บนพื้นหลังใหม่
+  if (
+    displayMode == MODE_GIF
+    &&
+    gifReady
+  ) {
+
+    gif.reset();
+
+
+    gifNextFrameAt =
+      0;
+
+
+    gifPrevDisposal =
+      0;
+  }
 }
 
 
@@ -3120,6 +4780,52 @@ void handleCommand(
 
 
   // ==================================================
+  // GIF / MODE
+  // ==================================================
+
+  if (
+    command.equalsIgnoreCase(
+      "MODE:GIF"
+    )
+  ) {
+
+    setDisplayMode(
+      MODE_GIF,
+      true
+    );
+
+    return;
+  }
+
+
+  if (
+    command.equalsIgnoreCase(
+      "MODE:TEXT"
+    )
+  ) {
+
+    setDisplayMode(
+      MODE_TEXT,
+      true
+    );
+
+    return;
+  }
+
+
+  if (
+    command.equalsIgnoreCase(
+      "GIF:DELETE"
+    )
+  ) {
+
+    deleteGif();
+
+    return;
+  }
+
+
+  // ==================================================
   // TEXT
   // ==================================================
 
@@ -3158,6 +4864,19 @@ void handleCommand(
         setMessage(
           newMessage
         );
+
+
+        // ส่งข้อความ = กลับไปโหมดข้อความ
+        if (
+          displayMode ==
+          MODE_GIF
+        ) {
+
+          setDisplayMode(
+            MODE_TEXT,
+            true
+          );
+        }
       }
 
 
@@ -3253,6 +4972,18 @@ void handleCommand(
   setMessage(
     command
   );
+
+
+  if (
+    displayMode ==
+    MODE_GIF
+  ) {
+
+    setDisplayMode(
+      MODE_TEXT,
+      true
+    );
+  }
 }
 
 
@@ -3493,6 +5224,10 @@ void setup() {
     xSemaphoreCreateMutex();
 
 
+  uploadMutex =
+    xSemaphoreCreateMutex();
+
+
   // ==================================================
   // BATTERY ADC
   // ==================================================
@@ -3663,6 +5398,38 @@ void setup() {
 
 
   // ==================================================
+  // GIF
+  // ==================================================
+
+  // ครั้งแรกจะ format พื้นที่ไฟล์ (ใช้เวลาไม่กี่วินาที)
+  fsReady =
+    LittleFS.begin(
+      true
+    );
+
+
+  gif.begin(
+    GIF_PALETTE_RGB565_BE
+  );
+
+
+  loadGifFromFlash();
+
+
+  setDisplayMode(
+    preferences.getUChar(
+      "mode",
+      0
+    )
+    ==
+    1
+      ? MODE_GIF
+      : MODE_TEXT,
+    false
+  );
+
+
+  // ==================================================
   // POWER
   // ==================================================
 
@@ -3679,6 +5446,12 @@ void setup() {
 
   BLEDevice::init(
     "HairClip-V1"
+  );
+
+
+  // MTU ใหญ่ = ส่ง GIF เร็วขึ้น
+  BLEDevice::setMTU(
+    517
   );
 
 
@@ -3712,6 +5485,22 @@ void setup() {
 
   pCharacteristic->setCallbacks(
     new CommandCallbacks()
+  );
+
+
+  BLECharacteristic *pGifCharacteristic =
+    pService->createCharacteristic(
+
+      GIF_DATA_UUID,
+
+      BLECharacteristic::PROPERTY_READ
+      |
+      BLECharacteristic::PROPERTY_WRITE
+    );
+
+
+  pGifCharacteristic->setCallbacks(
+    new GifDataCallbacks()
   );
 
 
@@ -3847,10 +5636,27 @@ void loop() {
 
 
   // ==================================================
+  // GIF UPLOAD
+  // ==================================================
+
+  processGifUpload();
+
+
+  // ==================================================
   // DISPLAY
   // ==================================================
 
   if (
+    displayEnabled
+    &&
+    displayMode == MODE_GIF
+    &&
+    gifReady
+  ) {
+
+    serviceGif();
+
+  } else if (
     displayEnabled
   ) {
 
